@@ -3,6 +3,7 @@
 ## 1.0.0 – noch nicht veröffentlicht
 
 ### Neu
+- **Schärfere Ecken beim Nachzeichnen**: Abgeschnittene Spitzen (Sterne, Keile) werden im Schnittpunkt der Kanten wiederhergestellt, auch flachere Knicke (Achteck, Zehneck) werden als echte Ecken erkannt, wenn beide Seiten gerade sind; Rundungen bleiben rund. Testbild: Abstand zur echten Ecke im Mittel 0,75 → 0,26 px, schlimmste Ecke 5,6 → 1,1 px, 30 % weniger Knoten (`cargo run --release --example ecken`). Im Druckmodus mit Eckenrundung wird nicht geschärft, die druckbaren Rundungen bleiben erhalten.
 - **Browser-Version im Container** (`zmn-web`): gleiche Engine, Bedienung im Browser vom Mac oder iPhone, Original/SVG-Vergleich mit Schieberegler, Speichern als SVG, PNG, PDF, DXF, EPS, STEP und 3MF. Texterkennung mit Tesseract (Farbmasken je Farbe, damit farbige Schrift auf farbigem Grund gelesen wird). Image `ghcr.io/mitkiprogrammieren/zeichnemichnach-web`, baut automatisch.
 - **Prüfstand** (`zmn-pruefstand`): Testbilder mit bekanntem Original, Messung von Farbfehler, Fehlpixeln, Kanten, Knoten, Zeit und zu schmalen Stellen; VTracer als Vergleich. Ergebnis: eigener Kern ist durchweg genauer als VTracer.
 - **Dünne Linien entmischen**: Linien und Ränder aus Mischpixeln bekommen ihre echte Farbe (statt blass) und die richtige Breite (Deckung bleibt erhalten). Fehlpixel bei Linien 2,6 % → 2,0 %, bei kleinen Bildern 1,5 % → 1,0 %.

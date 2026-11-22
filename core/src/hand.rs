@@ -2091,7 +2091,14 @@ fn map_and_trace(doc: &mut Doc, o: &Opts, h: &HandOpts) {
             round_corners(doc, (h.print_round_mm * ppm) as f32);
         }
     }
-    doc.vectorize(o);
+    if h.print && h.print_round_mm > 0.0 {
+        // gerundete Druckecken nicht wieder schärfen
+        let mut oc = o.clone();
+        oc.sharpen = false;
+        doc.vectorize(&oc);
+    } else {
+        doc.vectorize(o);
+    }
     if h.print {
         doc.hand.texts = doc.hand.saved.iter().filter(|t| !t.shapes.is_empty()).count();
         doc.hand.grads.clear();
