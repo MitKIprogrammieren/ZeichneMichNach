@@ -39,6 +39,8 @@ pub struct Group {
     /// vom Nutzer gesetzte Farbe
     pub over: Option<[u8; 3]>,
     pub transp: bool,
+    /// Farbe von Hand gewählt – nicht automatisch entmischen
+    pub fixed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +94,9 @@ pub struct Opts {
     pub symmetry: bool,
     /// Kanten subpixelgenau aus den Kantenpixeln des Bildes bestimmen
     pub subpx: bool,
+    /// Ecken schärfen (aus im Druckmodus mit Eckenrundung, sonst würden die
+    /// gerundeten Ecken wieder spitz)
+    pub sharpen: bool,
 }
 
 impl Default for Opts {
@@ -126,6 +131,7 @@ impl Default for Opts {
             straight: true,
             symmetry: true,
             subpx: true,
+            sharpen: true,
         }
     }
 }
@@ -205,7 +211,9 @@ impl Doc {
 
     /// Stufe 0: Analysebild erzeugen (bis 4x hochgerechnet).
     pub fn rasterize(&mut self, o: &Opts) {
-        let max = o.res as f64;
+        // nie unter die Originalgröße verkleinern (bis 1600 px): feine Details und Schrift
+        // gingen sonst verloren; kleine Bilder werden wie bisher hochgerechnet
+        let max = (o.res as f64).max(self.src_w.max(self.src_h).min(1600) as f64);
         let sc = (max / self.src_w.max(self.src_h).max(1) as f64).min(4.0);
         let w = ((self.src_w as f64 * sc).round() as usize).max(1);
         let h = ((self.src_h as f64 * sc).round() as usize).max(1);
@@ -240,7 +248,7 @@ impl Doc {
         }
         let k = k.clamp(1, self.q.pal.len());
         self.k = k;
-        self.groups = self.q.presets[k].iter().map(|m| Group { src: m.clone(), over: None, transp: false }).collect();
+        self.groups = self.q.presets[k].iter().map(|m| Group { src: m.clone(), over: None, transp: false, fixed: false }).collect();
         let cnt = &self.q.cnt;
         let gw = |g: &Group| g.src.iter().map(|&i| cnt.get(i).copied().unwrap_or(0)).sum::<usize>();
         self.groups.sort_by(|a, b| gw(b).cmp(&gw(a)));
@@ -327,6 +335,214 @@ impl Doc {
             }
         }
         self.g = gm;
+        self.unmix_thin();
+    }
+
+    /// Dünne Farben entmischen. Feine Linien und Ränder bestehen im Bild nur aus
+    /// Mischpixeln (Kantenglättung, Verkleinerung, JPEG): ihre Gruppe bekommt dann eine
+    /// blasse Mischfarbe und wird zu breit. Für jede Gruppe ohne Inneres wird die echte
+    /// Farbe aus Untergrund B und Mischfarbe P zurückgerechnet (P = B + α·(L − B),
+    /// verlängert bis an den Farbraumrand, höchstens 3-fach) und die Grenzpixel werden
+    /// nach ihrer Deckung α ≥ 0,5 neu verteilt – so sitzt die Kante wie im Original.
+    pub fn unmix_thin(&mut self) {
+        let (w, h) = (self.w, self.h);
+        let n = w * h;
+        if self.g.len() != n || n == 0 || self.data.len() != n * 4 || self.groups.len() < 2 {
+            return;
+        }
+        let g = &self.g;
+        // Abstand zur nächsten fremden Gruppe (Chamfer)
+        let mut d = vec![1e6f32; n];
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                let a = g[p];
+                if (x > 0 && g[p - 1] != a) || (x + 1 < w && g[p + 1] != a) || (y > 0 && g[p - w] != a) || (y + 1 < h && g[p + w] != a) {
+                    d[p] = 0.5;
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                if x > 0 {
+                    d[p] = d[p].min(d[p - 1] + 1.0);
+                }
+                if y > 0 {
+                    d[p] = d[p].min(d[p - w] + 1.0);
+                }
+            }
+        }
+        for y in (0..h).rev() {
+            for x in (0..w).rev() {
+                let p = y * w + x;
+                if x + 1 < w {
+                    d[p] = d[p].min(d[p + 1] + 1.0);
+                }
+                if y + 1 < h {
+                    d[p] = d[p].min(d[p + w] + 1.0);
+                }
+            }
+        }
+        let ng = self.groups.len();
+        let sc = self.sc.max(1.0) as f32;
+        let mut total = vec![0usize; ng];
+        let mut inner = vec![0usize; ng];
+        let mut nb = vec![std::collections::HashMap::<i16, usize>::new(); ng];
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                let a = g[p];
+                if a < 0 {
+                    continue;
+                }
+                let a = a as usize;
+                total[a] += 1;
+                if d[p] > 1.6 * sc {
+                    inner[a] += 1;
+                }
+                if x + 1 < w && g[p + 1] != g[p] {
+                    *nb[a].entry(g[p + 1]).or_insert(0) += 1;
+                }
+                if y + 1 < h && g[p + w] != g[p] {
+                    *nb[a].entry(g[p + w]).or_insert(0) += 1;
+                }
+                if x > 0 && g[p - 1] != g[p] {
+                    *nb[a].entry(g[p - 1]).or_insert(0) += 1;
+                }
+                if y > 0 && g[p - w] != g[p] {
+                    *nb[a].entry(g[p - w]).or_insert(0) += 1;
+                }
+            }
+        }
+        if std::env::var_os("ZMN_DEBUG").is_some() {
+            for gi in 0..ng {
+                eprintln!("    Entmischen: Gruppe {gi} {} gesamt {} innen {} over {:?} transp {}", hex(self.gcol(gi)), total[gi], inner[gi], self.groups[gi].over, self.groups[gi].transp);
+            }
+        }
+        let px = |p: usize| [self.data[p * 4] as f64, self.data[p * 4 + 1] as f64, self.data[p * 4 + 2] as f64];
+        let mut jobs: Vec<(usize, usize, [f64; 3], [f64; 3])> = Vec::new();
+        for gi in 0..ng {
+            if self.groups[gi].transp || self.groups[gi].fixed || total[gi] < (20.0 * sc * sc) as usize {
+                continue;
+            }
+            if inner[gi] as f64 > 0.08 * total[gi] as f64 {
+                continue;
+            }
+            let Some((&bg, &cnt)) = nb[gi].iter().max_by_key(|e| *e.1) else { continue };
+            let all: usize = nb[gi].values().sum();
+            if bg < 0 || (cnt as f64) < 0.6 * all as f64 || self.groups[bg as usize].transp {
+                continue;
+            }
+            let bg = bg as usize;
+            // Untergrund muss selbst eine echte Fläche sein
+            if inner[bg] < total[bg] / 3 {
+                continue;
+            }
+            let pc = self.gcol(gi).map(|v| v as f64);
+            let b = self.gcol(bg).map(|v| v as f64);
+            let dir = [pc[0] - b[0], pc[1] - b[1], pc[2] - b[2]];
+            let dl = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            if dl < 40.0 {
+                continue;
+            }
+            let mut t = 3.0f64;
+            for k in 0..3 {
+                if dir[k] < -1e-6 {
+                    t = t.min(b[k] / -dir[k]);
+                } else if dir[k] > 1e-6 {
+                    t = t.min((255.0 - b[k]) / dir[k]);
+                }
+            }
+            if t < 1.08 {
+                continue;
+            }
+            let l = [0, 1, 2].map(|k| (b[k] + t * dir[k]).clamp(0.0, 255.0));
+            jobs.push((gi, bg, b, l));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let mut g2 = self.g.clone();
+        let reach = 2.0 * sc;
+        for &(gi, bg, b, l) in &jobs {
+            let dir = [l[0] - b[0], l[1] - b[1], l[2] - b[2]];
+            let dd = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+            // Schwelle so wählen, dass die Fläche der Farbe der aufsummierten Deckung
+            // entspricht („Tinte bleibt erhalten“) – bei Linien schmaler als ein Pixel
+            // wäre α ≥ 0,5 nirgends erreicht und die Linie zerfiele
+            let mut als: Vec<f64> = (0..n)
+                .filter(|&p| (self.g[p] == gi as i16 || self.g[p] == bg as i16) && d[p] <= reach)
+                .map(|p| {
+                    let c = px(p);
+                    (((c[0] - b[0]) * dir[0] + (c[1] - b[1]) * dir[1] + (c[2] - b[2]) * dir[2]) / dd).clamp(0.0, 1.0)
+                })
+                .collect();
+            let ink: f64 = als.iter().filter(|&&a| a > 0.08).sum();
+            als.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            let k = (ink.round() as usize).min(als.len().saturating_sub(1));
+            let thr = als.get(k).copied().unwrap_or(0.5).clamp(0.12, 0.5);
+            let mut amap = vec![-1f32; n];
+            for p in 0..n {
+                let a = self.g[p];
+                if (a != gi as i16 && a != bg as i16) || d[p] > reach {
+                    continue;
+                }
+                let c = px(p);
+                amap[p] = (((c[0] - b[0]) * dir[0] + (c[1] - b[1]) * dir[1] + (c[2] - b[2]) * dir[2]) / dd) as f32;
+            }
+            let thr = thr as f32;
+            // Deckung leicht weichzeichnen: Rauschen und Treppen der Hochrechnung
+            // verschwinden, die Kante wird eine glatte Höhenlinie
+            let br = ((self.sc * 0.5).round() as usize).max(1);
+            if self.sc > 1.5 {
+                for _ in 0..2 {
+                    let src = amap.clone();
+                    for y in 0..h {
+                        for x in 0..w {
+                            let p = y * w + x;
+                            if src[p] < 0.0 {
+                                continue;
+                            }
+                            let (mut s, mut c) = (0f32, 0f32);
+                            for yy in y.saturating_sub(br)..(y + br + 1).min(h) {
+                                for xx in x.saturating_sub(br)..(x + br + 1).min(w) {
+                                    let v = src[yy * w + xx];
+                                    if v >= 0.0 {
+                                        s += v;
+                                        c += 1.0;
+                                    }
+                                }
+                            }
+                            amap[p] = s / c;
+                        }
+                    }
+                }
+            }
+            for y in 1..h.saturating_sub(1) {
+                for x in 1..w.saturating_sub(1) {
+                    let p = y * w + x;
+                    let al = amap[p];
+                    if al < 0.0 && self.g[p] != gi as i16 {
+                        continue;
+                    }
+                    // Grat: höher als beide Nachbarn in einer Richtung → gehört zur Linie
+                    // (hält Linien zusammen, die schmaler sind als ein Pixel)
+                    let ridge = al >= 0.15 && self.g[p] == gi as i16
+                        && [(1usize, 1usize), (w, w), (w + 1, w + 1), (w - 1, w - 1)].iter().any(|&(o1, o2)| {
+                            let (a1, a2) = (amap[p - o1], amap[p + o2]);
+                            al >= a1 && al >= a2 && (al > a1 || al > a2)
+                        });
+                    if al >= thr || ridge {
+                        g2[p] = gi as i16;
+                    } else if self.g[p] == gi as i16 {
+                        g2[p] = bg as i16;
+                    }
+                }
+            }
+            self.groups[gi].over = Some(l.map(|v| v.round() as u8));
+        }
+        self.g = g2;
     }
 
     /// Stufe 3: Konturen verfolgen und Kurven anpassen.
@@ -2003,6 +2219,183 @@ fn build_chains(lab: &Lab) -> (Vec<Chain>, Vec<u8>) {
 }
 
 /// Ausgleichsgerade (Schwerpunkt, Richtung, größte Abweichung).
+/// Index in einer Punktfolge (geschlossen: zyklisch), None außerhalb einer offenen Folge.
+fn idx_at(i: i64, m: usize, closed: bool) -> Option<usize> {
+    if closed {
+        Some(i.rem_euclid(m as i64) as usize)
+    } else if i >= 0 && i < m as i64 {
+        Some(i as usize)
+    } else {
+        None
+    }
+}
+
+/// Punkte einer Seite neben einer Ecke für die Geradenanpassung: ab `from` Schritte
+/// in Richtung `dir`, Abstand k0…k2, endet vor der nächsten Ecke. Mindestens 4 Punkte.
+fn side_pts(pts: &[Pt], corner: &[bool], from: i64, dir: i64, k0: i64, k2: i64, closed: bool) -> Option<Vec<Pt>> {
+    let m = pts.len();
+    let mut out = Vec::new();
+    for j in 1..=k2 {
+        let q = idx_at(from + dir * j, m, closed)?;
+        if q as i64 == from.rem_euclid(m as i64) || corner[q] {
+            break;
+        }
+        if j >= k0 {
+            out.push(pts[q]);
+        }
+    }
+    if out.len() >= 4 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Schnittpunkt zweier Seitengeraden, wenn er vor beiden Seiten liegt (die Ecke wird
+/// nach außen verlängert, nie nach innen). Rückgabe: (Punkt, Innenwinkel).
+fn corner_meet(left: &[Pt], right: &[Pt], pi: Pt, pj: Pt, sc: f64) -> Option<(Pt, f64)> {
+    let a = line_fit(left)?;
+    let b = line_fit(right)?;
+    let rmax = (0.3 * sc).max(0.35);
+    if a.2 > rmax || b.2 > rmax {
+        return None;
+    }
+    // gerichtet: links läuft auf die Ecke zu, rechts von ihr weg
+    let cl = left.iter().fold([0.0, 0.0], |s, q| addp(s, *q));
+    let cl = mulp(cl, 1.0 / left.len() as f64);
+    let cr_ = right.iter().fold([0.0, 0.0], |s, q| addp(s, *q));
+    let cr_ = mulp(cr_, 1.0 / right.len() as f64);
+    let dl = if dot(a.1, sub(pi, cl)) >= 0.0 { a.1 } else { mulp(a.1, -1.0) };
+    let dr = if dot(b.1, sub(cr_, pj)) >= 0.0 { b.1 } else { mulp(b.1, -1.0) };
+    // fast gerade weiter (kein Knick) oder fast umkehrend (Spitze unter 8°): keine Ecke
+    let cosd = dot(dl, dr);
+    if cosd > 0.94 || cosd < -0.99 {
+        return None;
+    }
+    let dd = sub(b.0, a.0);
+    let t = (dd[0] * b.1[1] - dd[1] * b.1[0]) / (a.1[0] * b.1[1] - a.1[1] * b.1[0]);
+    let x = addp(a.0, mulp(a.1, t));
+    if dot(sub(x, cl), dl) <= 0.0 || dot(sub(cr_, x), dr) <= 0.0 {
+        return None;
+    }
+    let turn = cosd.clamp(-1.0, 1.0).acos();
+    let inner = std::f64::consts::PI - turn;
+    Some((x, inner))
+}
+
+/// Ecken schärfen (subpixelgenaue Punkte):
+/// 1. Spitzen, die die Pixelauswertung abgeschnitten hat (zwei nahe Ecken mit kurzem
+///    Stück dazwischen), werden zu einer Ecke im Schnittpunkt der Seitengeraden.
+/// 2. Jede Ecke wandert in den Schnittpunkt ihrer beiden Seitengeraden.
+/// Flache Kandidaten (`weak`), deren Seiten nicht gerade sind, sind danach keine Ecken.
+fn sharpen_corners(pts: &mut Vec<Pt>, corner: &mut Vec<bool>, fixed: &mut Vec<bool>, weak: &mut Vec<bool>, closed: bool, sc: f64) {
+    let k0 = js_round(sc) as i64 + 1;
+    let k2 = k0 + (js_round(2.5 * sc) as i64).max(3);
+    let compact = |pts: &mut Vec<Pt>, corner: &mut Vec<bool>, fixed: &mut Vec<bool>, weak: &mut Vec<bool>, remove: &[bool]| {
+        if remove.iter().any(|&r| r) {
+            let keep: Vec<usize> = (0..pts.len()).filter(|&i| !remove[i]).collect();
+            *pts = keep.iter().map(|&i| pts[i]).collect();
+            *corner = keep.iter().map(|&i| corner[i]).collect();
+            *fixed = keep.iter().map(|&i| fixed[i]).collect();
+            *weak = keep.iter().map(|&i| weak[i]).collect();
+        }
+    };
+    // 1. abgeschnittene Spitzen
+    let m = pts.len();
+    if m >= 12 {
+        let cs: Vec<usize> = (0..m).filter(|&i| corner[i]).collect();
+        let mut remove = vec![false; m];
+        let chord_max = 3.0 * sc + 2.0;
+        let nc = cs.len();
+        let pairs = if closed { nc } else { nc.saturating_sub(1) };
+        let mut q = 0;
+        while q < pairs && nc >= 2 {
+            let (i, j) = (cs[q], cs[(q + 1) % nc]);
+            let gap = if j > i { j - i } else { j + m - i };
+            let ok = !fixed[i] && !fixed[j] && !remove[i] && !remove[j] && gap >= 1 && gap <= (4.0 * chord_max) as usize && (closed || j > i);
+            if ok {
+                let (pi, pj) = (pts[i], pts[j]);
+                let chord = (pj[0] - pi[0]).hypot(pj[1] - pi[1]);
+                if chord <= chord_max {
+                    let left = side_pts(pts, corner, i as i64, -1, 1, k2 + k0, closed);
+                    let right = side_pts(pts, corner, j as i64, 1, 1, k2 + k0, closed);
+                    if let (Some(l), Some(r)) = (left, right) {
+                        if let Some((x, inner)) = corner_meet(&l, &r, pi, pj, sc) {
+                            let mid = mulp(addp(pi, pj), 0.5);
+                            let lim = ((2.0 * sc + 1.0 + chord) / (inner / 2.0).sin().max(0.05)).min(14.0 * sc + 4.0);
+                            if inner < 100f64.to_radians() && (x[0] - mid[0]).hypot(x[1] - mid[1]) <= lim {
+                                pts[i] = x;
+                                weak[i] = false;
+                                let mut t = i;
+                                loop {
+                                    t = (t + 1) % m;
+                                    remove[t] = true;
+                                    if t == j {
+                                        break;
+                                    }
+                                }
+                                q += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            q += 1;
+        }
+        compact(pts, corner, fixed, weak, &remove);
+    }
+    // 2. einzelne Ecken
+    let m = pts.len();
+    if closed && (m as i64) <= 2 * k2 + 2 {
+        for i in 0..m {
+            if weak[i] {
+                corner[i] = false;
+            }
+        }
+        return;
+    }
+    let mut remove = vec![false; m];
+    for i in 0..m {
+        if !corner[i] || fixed[i] {
+            continue;
+        }
+        let ii = i as i64;
+        let mut done = false;
+        // spitze Ecken: nah an der Spitze sind die Kanten durch die Pixel verbogen,
+        // dann die Geraden weiter weg ansetzen
+        for f in 1..=3i64 {
+            let (s0, s1) = (k0 * f, k0 * f + (k2 - k0));
+            let left = side_pts(pts, corner, ii, -1, s0, s1, closed);
+            let right = side_pts(pts, corner, ii, 1, s0, s1, closed);
+            let near_free = (1..s0).all(|j| [ii + j, ii - j].iter().all(|&x| idx_at(x, m, closed).map(|q| !corner[q] && !remove[q]).unwrap_or(false)));
+            let (Some(l), Some(r), true) = (left, right, near_free) else { continue };
+            let Some((x, inner)) = corner_meet(&l, &r, pts[i], pts[i], sc) else { continue };
+            if f > 1 && inner > 75f64.to_radians() {
+                continue;
+            }
+            let lim = ((2.0 * sc + 1.0) * f as f64 / (inner / 2.0).sin().max(0.05)).min(10.0 * sc * f as f64 + 2.0);
+            if (x[0] - pts[i][0]).hypot(x[1] - pts[i][1]) > lim {
+                continue;
+            }
+            pts[i] = x;
+            for j in 1..s0 {
+                for y in [ii + j, ii - j] {
+                    if let Some(q) = idx_at(y, m, closed) {
+                        remove[q] = true;
+                    }
+                }
+            }
+            done = true;
+            break;
+        }
+        if !done && weak[i] {
+            corner[i] = false;
+        }
+    }
+    compact(pts, corner, fixed, weak, &remove);
+}
+
 fn line_fit(p: &[Pt]) -> Option<(Pt, Pt, f64)> {
     let n = p.len();
     if n < 2 {
@@ -2377,12 +2770,16 @@ pub fn vectorize_shared(gm: &[i16], data: &[u8], w: usize, h: usize, ng: usize, 
                 let v = sub(c, b);
                 ang[i] = (u[0] * v[1] - u[1] * v[0]).atan2(dot(u, v)).abs();
             }
+            // subpixelgenau: auch flachere Knicke (Achteck, Zehneck) sind Kandidaten –
+            // sie bleiben nur Ecke, wenn beide Seiten wirklich gerade sind (siehe sharpen_corners)
+            let thr_w = if use_sub { thr.min(24f64.to_radians()) } else { thr };
+            let mut weak = vec![false; m];
             for i in 0..m {
                 if fixed[i] {
                     corner[i] = true;
                     continue;
                 }
-                if ang[i] < thr {
+                if ang[i] < thr_w {
                     continue;
                 }
                 let mut mx = true;
@@ -2394,61 +2791,18 @@ pub fn vectorize_shared(gm: &[i16], data: &[u8], w: usize, h: usize, ng: usize, 
                     }
                 }
                 corner[i] = mx;
+                weak[i] = mx && ang[i] < thr;
             }
-            // Ecken schärfen: Die Pixelauswertung rundet Ecken ab. Die Kanten beiderseits
-            // werden als Geraden verlängert und im Schnittpunkt zur scharfen Ecke vereint.
-            if use_sub {
-                let k0 = js_round(sc) as i64 + 1;
-                let k2 = k0 + (js_round(2.5 * sc) as i64).max(3);
-                let mut remove = vec![false; m];
+            // Ecken schärfen: Die Pixelauswertung rundet Ecken ab und schneidet spitze
+            // Ecken ab. Die Kanten beiderseits werden als Geraden verlängert und im
+            // Schnittpunkt zur scharfen Ecke vereint.
+            if use_sub && o.sharpen {
+                sharpen_corners(&mut pts, &mut corner, &mut fixed, &mut weak, ch.closed, sc);
+            } else {
                 for i in 0..m {
-                    if !corner[i] || fixed[i] || (ch.closed && (m as i64) <= 2 * k2 + 2) {
-                        continue;
+                    if weak[i] {
+                        corner[i] = false;
                     }
-                    let mut clear = true;
-                    'chk: for j in 1..=k2 {
-                        for idx in [i as i64 + j, i as i64 - j] {
-                            if !ch.closed && (idx < 0 || idx >= m as i64) {
-                                clear = false;
-                                break 'chk;
-                            }
-                            let q = get(idx);
-                            if q == i || corner[q] || remove[q] {
-                                clear = false;
-                                break 'chk;
-                            }
-                        }
-                    }
-                    if !clear {
-                        continue;
-                    }
-                    let left: Vec<Pt> = (k0..=k2).map(|j| pts[get(i as i64 - j)]).collect();
-                    let right: Vec<Pt> = (k0..=k2).map(|j| pts[get(i as i64 + j)]).collect();
-                    let (Some(a), Some(b)) = (line_fit(&left), line_fit(&right)) else { continue };
-                    let rmax = (0.3 * sc).max(0.35);
-                    if a.2 > rmax || b.2 > rmax {
-                        continue;
-                    }
-                    let cr = a.1[0] * b.1[1] - a.1[1] * b.1[0];
-                    if cr.abs() < 0.34 {
-                        continue;
-                    }
-                    let dd = sub(b.0, a.0);
-                    let t = (dd[0] * b.1[1] - dd[1] * b.1[0]) / cr;
-                    let x = addp(a.0, mulp(a.1, t));
-                    if (x[0] - pts[i][0]).hypot(x[1] - pts[i][1]) > 2.0 * sc + 1.0 {
-                        continue;
-                    }
-                    pts[i] = x;
-                    for j in 1..k0 {
-                        remove[get(i as i64 + j)] = true;
-                        remove[get(i as i64 - j)] = true;
-                    }
-                }
-                if remove.iter().any(|&r| r) {
-                    let keep: Vec<usize> = (0..m).filter(|&i| !remove[i]).collect();
-                    pts = keep.iter().map(|&i| pts[i]).collect();
-                    corner = keep.iter().map(|&i| corner[i]).collect();
                 }
             }
             let m = pts.len();
